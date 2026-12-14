@@ -9,13 +9,19 @@ import android.provider.DocumentsContract.Document;
 import android.provider.OpenableColumns;
 import android.webkit.MimeTypeMap;
 
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.attribute.PosixFileAttributeView;
 import java.util.ArrayDeque;
+import java.util.Arrays;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashSet;
@@ -356,27 +362,55 @@ final class Storage {
         }
     }
 
-    static boolean isText(Entry entry) {
-        if (entry.type.startsWith("text/")) return true;
-        String name = entry.name.toLowerCase(Locale.ROOT);
-        return name.endsWith(".md") || name.endsWith(".markdown") || name.endsWith(".json")
-            || name.endsWith(".yaml") || name.endsWith(".yml") || name.endsWith(".toml")
-            || name.endsWith(".log") || name.endsWith(".csv");
+    TextFile readText(Entry entry) throws IOException {
+        byte[] bytes = readEditorBytes(entry);
+        return bytes == null ? null : TextFile.decode(bytes);
     }
 
-    String preview(Entry entry) throws IOException {
-        int limit = 64 * 1024;
+    private byte[] readEditorBytes(Entry entry) throws IOException {
+        if (entry.size > TextFile.LIMIT) return null;
         try (InputStream stream = openInput(entry);
-             java.io.ByteArrayOutputStream output = new java.io.ByteArrayOutputStream()) {
-            byte[] buffer = new byte[4096];
-            while (output.size() <= limit) {
-                int read = stream.read(buffer, 0, Math.min(buffer.length, limit + 1 - output.size()));
-                if (read == -1) break;
+             ByteArrayOutputStream output = new ByteArrayOutputStream()) {
+            byte[] buffer = new byte[8192];
+            while (output.size() <= TextFile.LIMIT) {
+                int read = stream.read(buffer, 0, Math.min(buffer.length, TextFile.LIMIT + 1 - output.size()));
+                if (read == -1) return output.toByteArray();
                 output.write(buffer, 0, read);
             }
-            byte[] bytes = output.toByteArray();
-            String text = new String(bytes, 0, Math.min(bytes.length, limit), java.nio.charset.StandardCharsets.UTF_8);
-            return bytes.length > limit ? text + "\n\n[Preview ends here. Use Open with to read the rest.]" : text;
+            return null;
+        }
+    }
+
+    void saveText(Entry entry, TextFile original, String text) throws IOException {
+        byte[] bytes = original.encode(text);
+        if (bytes.length > TextFile.LIMIT) throw new IOException("This file is too large for the editor.");
+        if (entry.file == null) {
+            checkEditorVersion(readShared(entry.parent, entry.uri, entry.tree), original);
+            try (OutputStream output = openOutput(entry)) {
+                output.write(bytes);
+            }
+            return;
+        }
+
+        File actual = entry.file.getCanonicalFile();
+        Path target = actual.toPath();
+        Path temporary = Files.createTempFile(target.getParent(), ".yhwh-", ".tmp");
+        try {
+            Files.write(temporary, bytes);
+            if (Files.getFileAttributeView(target, PosixFileAttributeView.class) != null) {
+                Files.setPosixFilePermissions(temporary, Files.getPosixFilePermissions(target));
+            }
+            checkEditorVersion(local(entry.parent, entry.file), original);
+            if (!actual.equals(entry.file.getCanonicalFile())) throw new IOException("The file moved while editing.");
+            Files.move(temporary, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+        } finally {
+            Files.deleteIfExists(temporary);
+        }
+    }
+
+    private void checkEditorVersion(Entry entry, TextFile original) throws IOException {
+        if (!Arrays.equals(original.bytes(), readEditorBytes(entry))) {
+            throw new IOException("The file changed on disk. Copy your edits before reopening it.");
         }
     }
 

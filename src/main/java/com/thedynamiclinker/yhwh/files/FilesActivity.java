@@ -864,10 +864,7 @@ public final class FilesActivity extends Activity {
             try {
                 Storage.Entry item = storage.restore(location);
                 if (item.folder()) loadDirectory(item);
-                else if (Storage.isText(item)) {
-                    String contents = storage.preview(item);
-                    ui(() -> showPreview(item, contents));
-                } else ui(() -> openMediaOrExternal(item));
+                else openDocument(item);
             } catch (IOException | SecurityException error) {
                 ui(() -> new AlertDialog.Builder(this).setTitle("Item unavailable")
                     .setMessage(location.name() + " may have moved, been renamed, or lost access.")
@@ -914,23 +911,21 @@ public final class FilesActivity extends Activity {
     }
 
     private void openItem(Storage.Entry file) {
-        if (file.folder()) {
-            submit(() -> loadDirectory(file));
-            return;
-        }
-        if (Storage.isText(file)) {
-            submit(() -> {
-                String contents = storage.preview(file);
-                ui(() -> showPreview(file, contents));
-            });
-        } else openMediaOrExternal(file);
+        submit(() -> {
+            if (file.folder()) loadDirectory(file);
+            else openDocument(file);
+        });
     }
 
-    private void openMediaOrExternal(Storage.Entry file) {
-        if (!MediaPreview.isImage(file)) {
-            openExternally(file, false);
-            return;
-        }
+    private void openDocument(Storage.Entry file) throws IOException {
+        TextFile text = storage.readText(file);
+        ui(() -> {
+            if (text == null) openExternally(file, false);
+            else showEditor(file, text);
+        });
+    }
+
+    private void openGallery(Storage.Entry file) {
         if (gallery != null) gallery.dismiss();
         gallery = new Gallery(this, storage, file, sort.order(), this::rememberFile,
             entry -> openExternally(entry, true));
@@ -940,18 +935,56 @@ public final class FilesActivity extends Activity {
         gallery.open();
     }
 
-    private void showPreview(Storage.Entry file, String contents) {
+    private void showEditor(Storage.Entry file, TextFile original) {
         rememberFile(file);
-        TextView text = label(contents.isEmpty() ? "Empty file" : contents, 14, INK);
-        text.setTypeface(Typeface.MONOSPACE);
-        text.setTextIsSelectable(true);
-        text.setPadding(dp(20), dp(12), dp(20), dp(16));
-        ScrollView scroll = new ScrollView(this);
-        scroll.addView(text);
-        new AlertDialog.Builder(this).setTitle(file.name()).setView(scroll)
-            .setNegativeButton("Close", null)
-            .setPositiveButton("Open with…", (dialog, which) -> openExternally(file, true))
-            .show();
+        EditText editor = new EditText(this);
+        editor.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE
+            | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        editor.setTypeface(Typeface.MONOSPACE);
+        editor.setTextSize(14);
+        editor.setGravity(Gravity.TOP | Gravity.START);
+        editor.setHorizontallyScrolling(true);
+        editor.setMinLines(8);
+        editor.setMaxLines(20);
+        editor.setPadding(dp(20), dp(12), dp(20), dp(16));
+        editor.setText(original.text());
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle(file.name()).setView(editor)
+            .setNegativeButton("Close", null).setPositiveButton("Save", null).create();
+        dialog.setCancelable(false);
+        dialog.show();
+        dialog.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+            | WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN);
+        Button save = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
+        Button close = dialog.getButton(AlertDialog.BUTTON_NEGATIVE);
+        save.setOnClickListener(view -> {
+            String text = editor.getText().toString();
+            if (text.equals(original.text())) {
+                dialog.dismiss();
+                return;
+            }
+            if (busy) return;
+            editor.setEnabled(false);
+            save.setEnabled(false);
+            close.setEnabled(false);
+            submit(() -> {
+                try {
+                    storage.saveText(file, original, text);
+                } catch (IOException | RuntimeException error) {
+                    ui(() -> {
+                        editor.setEnabled(true);
+                        save.setEnabled(true);
+                        close.setEnabled(true);
+                    });
+                    throw error;
+                }
+            }, dialog::dismiss);
+        });
+        close.setOnClickListener(view -> {
+            if (original.text().contentEquals(editor.getText())) dialog.dismiss();
+            else new AlertDialog.Builder(this).setTitle("Discard unsaved edits?")
+                .setNegativeButton("Keep editing", null)
+                .setPositiveButton("Discard", (choice, which) -> dialog.dismiss()).show();
+        });
     }
 
     private void rememberFile(Storage.Entry file) {
@@ -1065,6 +1098,12 @@ public final class FilesActivity extends Activity {
         ArrayList<String> labels = new ArrayList<>();
         ArrayList<Runnable> tasks = new ArrayList<>();
         labels.add("Open"); tasks.add(() -> openItem(file));
+        if (!file.folder()) {
+            labels.add("Open with…"); tasks.add(() -> openExternally(file, true));
+            if (MediaPreview.isImage(file)) {
+                labels.add("Open gallery"); tasks.add(() -> openGallery(file));
+            }
+        }
         labels.add("Select"); tasks.add(() -> toggleSelection(file));
         labels.add("Copy"); tasks.add(() -> copy(Collections.singletonList(file), false));
         labels.add("Move"); tasks.add(() -> copy(Collections.singletonList(file), true));
@@ -1665,12 +1704,7 @@ public final class FilesActivity extends Activity {
         }
 
         @Override public void output(String message) { ui(() -> notice(message)); }
-        @Override public void open(Storage.Entry file) throws IOException {
-            if (Storage.isText(file)) {
-                String contents = storage.preview(file);
-                ui(() -> showPreview(file, contents));
-            } else ui(() -> openMediaOrExternal(file));
-        }
+        @Override public void open(Storage.Entry file) throws IOException { openDocument(file); }
         @Override public boolean confirmDelete(List<Storage.Entry> files) throws IOException {
             return FilesActivity.this.confirmDelete(files);
         }
